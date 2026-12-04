@@ -285,9 +285,10 @@ public class TemplateExpansionActionTest extends FoundationTestCase {
   public void testCascadeExpansionsFalsePreventsCascadingAndBridging() throws Exception {
     // 1. Swapping placeholders without cascading
     assertThat(
-            NonCascadingTemplateExpander.expand(
+            TemplateExpander.expand(
                 "{A} and {B}",
-                ImmutableList.of(Substitution.of("{A}", "{B}"), Substitution.of("{B}", "{A}"))))
+                ImmutableList.of(Substitution.of("{A}", "{B}"), Substitution.of("{B}", "{A}")),
+                /* cascadeExpansions= */ false))
         .isEqualTo("{B} and {A}");
 
     // 2. Replacement containing a subsequent key is not re-expanded
@@ -306,92 +307,143 @@ public class TemplateExpansionActionTest extends FoundationTestCase {
 
     // 3. Deleting or replacing an interior token does not bridge outer text into a later match
     assertThat(
-            NonCascadingTemplateExpander.expand(
+            TemplateExpander.expand(
                 "fooXbar and f_bar",
                 ImmutableList.of(
                     Substitution.of("X", ""),
                     Substitution.of("_", "oo"),
-                    Substitution.of("foobar", "BRIDGED"))))
+                    Substitution.of("foobar", "BRIDGED")),
+                /* cascadeExpansions= */ false))
         .isEqualTo("foobar and foobar");
+  }
+
+  @Test
+  public void testCascadeExpansionsTrueHandlesSeamBridgingAndPreemption() throws Exception {
+    // Cascaded match at rank 1 preempts untouched match at rank 2 ("X_ac" -> "a_ac" -> "Wc")
+    assertThat(
+            TemplateExpander.expand(
+                "X_ac",
+                ImmutableList.of(
+                    Substitution.of("X", "a"),
+                    Substitution.of("a_a", "W"),
+                    Substitution.of("ac", "Z")),
+                /* cascadeExpansions= */ true))
+        .isEqualTo("Wc");
+
+    // Adjacent replacements combine to trigger a later rank ("XY" -> "ab" -> "Z")
+    assertThat(
+            TemplateExpander.expand(
+                "XY",
+                ImmutableList.of(
+                    Substitution.of("X", "a"),
+                    Substitution.of("Y", "b"),
+                    Substitution.of("ab", "Z")),
+                /* cascadeExpansions= */ true))
+        .isEqualTo("Z");
+
+    // Deletion bridges outer characters into a later match ("fooXbar" -> "foobar" -> "Z")
+    assertThat(
+            TemplateExpander.expand(
+                "fooXbar",
+                ImmutableList.of(
+                    Substitution.of("X", ""),
+                    Substitution.of("Y", "unused1"),
+                    Substitution.of("foobar", "Z")),
+                /* cascadeExpansions= */ true))
+        .isEqualTo("Z");
   }
 
   @Test
   public void testCascadeExpansionsFalseRespectsSpecificationPriorityOrder() throws Exception {
     // Partial overlap: earlier-specified substitution claims shared characters first.
     assertThat(
-            NonCascadingTemplateExpander.expand(
-                "abc", ImmutableList.of(Substitution.of("bc", "Y"), Substitution.of("ab", "X"))))
+            TemplateExpander.expand(
+                "abc",
+                ImmutableList.of(Substitution.of("bc", "Y"), Substitution.of("ab", "X")),
+                /* cascadeExpansions= */ false))
         .isEqualTo("aY");
     assertThat(
-            NonCascadingTemplateExpander.expand(
-                "abc", ImmutableList.of(Substitution.of("ab", "X"), Substitution.of("bc", "Y"))))
+            TemplateExpander.expand(
+                "abc",
+                ImmutableList.of(Substitution.of("ab", "X"), Substitution.of("bc", "Y")),
+                /* cascadeExpansions= */ false))
         .isEqualTo("Xc");
 
     // Prefix overlap: earlier-specified substitution wins.
     assertThat(
-            NonCascadingTemplateExpander.expand(
+            TemplateExpander.expand(
                 "$FOO_BAR $FOO",
-                ImmutableList.of(Substitution.of("$FOO", "1"), Substitution.of("$FOO_BAR", "2"))))
+                ImmutableList.of(Substitution.of("$FOO", "1"), Substitution.of("$FOO_BAR", "2")),
+                /* cascadeExpansions= */ false))
         .isEqualTo("1_BAR 1");
     assertThat(
-            NonCascadingTemplateExpander.expand(
+            TemplateExpander.expand(
                 "$FOO_BAR $FOO",
-                ImmutableList.of(Substitution.of("$FOO_BAR", "2"), Substitution.of("$FOO", "1"))))
+                ImmutableList.of(Substitution.of("$FOO_BAR", "2"), Substitution.of("$FOO", "1")),
+                /* cascadeExpansions= */ false))
         .isEqualTo("2 1");
 
     // Suffix overlap: earlier-specified substitution wins.
     assertThat(
-            NonCascadingTemplateExpander.expand(
+            TemplateExpander.expand(
                 "MY_VAR",
-                ImmutableList.of(Substitution.of("VAR", "1"), Substitution.of("MY_VAR", "2"))))
+                ImmutableList.of(Substitution.of("VAR", "1"), Substitution.of("MY_VAR", "2")),
+                /* cascadeExpansions= */ false))
         .isEqualTo("MY_1");
     assertThat(
-            NonCascadingTemplateExpander.expand(
+            TemplateExpander.expand(
                 "MY_VAR",
-                ImmutableList.of(Substitution.of("MY_VAR", "2"), Substitution.of("VAR", "1"))))
+                ImmutableList.of(Substitution.of("MY_VAR", "2"), Substitution.of("VAR", "1")),
+                /* cascadeExpansions= */ false))
         .isEqualTo("2");
   }
 
   @Test
-  public void testCascadeExpansionsFalseEvaluatesComputedSubstitutionOnce() throws Exception {
-    AtomicInteger evalCount = new AtomicInteger(0);
-    Substitution countingSub =
-        new Substitution.ComputedSubstitution("{K}") {
-          @Override
-          public String getValue() {
-            evalCount.incrementAndGet();
-            return "V";
-          }
-        };
+  public void testUnifiedExpanderEvaluatesComputedSubstitutionOnceInBothModes() throws Exception {
+    for (boolean cascade : new boolean[] {false, true}) {
+      AtomicInteger evalCount = new AtomicInteger(0);
+      Substitution countingSub =
+          new Substitution.ComputedSubstitution("{K}") {
+            @Override
+            public String getValue() {
+              evalCount.incrementAndGet();
+              return "V";
+            }
+          };
 
-    String expanded =
-        NonCascadingTemplateExpander.expand(
-            "{K}-{K}-{K}", ImmutableList.of(countingSub, Substitution.of("{OTHER}", "O")));
-    assertThat(expanded).isEqualTo("V-V-V");
-    assertThat(evalCount.get()).isEqualTo(1);
+      String expanded =
+          TemplateExpander.expand(
+              "{K}-{K}-{K}",
+              ImmutableList.of(
+                  countingSub, Substitution.of("{O1}", "1"), Substitution.of("{O2}", "2")),
+              cascade);
+      assertThat(expanded).isEqualTo("V-V-V");
+      assertThat(evalCount.get()).isEqualTo(1);
+    }
   }
 
   @Test
-  public void testNonCascadingExpanderWideClustersAndRandomOracleEquivalence() throws Exception {
-    // Exercise cluster widths > 64 and > 8192 (bitset and TreeMap paths).
-    for (int clusterTarget : new int[] {100, 9000}) {
-      String longA = "a".repeat(clusterTarget);
-      String longB = "a".repeat(clusterTarget - 1) + "b";
+  public void testUnifiedExpanderDualModeRandomOracleEquivalence() throws Exception {
+    for (int len : new int[] {100, 9000}) {
+      String longA = "a".repeat(len);
+      String longB = "a".repeat(len - 1) + "b";
       String tpl = longA + "b";
       List<Substitution> subs =
           ImmutableList.of(
               Substitution.of(longB, "SECOND"),
               Substitution.of(longA, "FIRST"),
               Substitution.of("ab", "TINY"));
-      assertThat(NonCascadingTemplateExpander.expand(tpl, subs))
+      assertThat(TemplateExpander.expand(tpl, subs, /* cascadeExpansions= */ false))
           .isEqualTo(expandReferenceIntervals(tpl, subs));
+      assertThat(TemplateExpander.expand(tpl, subs, /* cascadeExpansions= */ true))
+          .isEqualTo(expandReferenceCascading(tpl, subs));
     }
 
-    // Property test across 2,000 random & adversarial cases (including binary 0x00/0xFF, > 0xFF
-    // chars, empty keys, and dense overlapping keys).
+    // Property test across 5,000 random & adversarial cases (covering both <= 8 SIMD path and > 8
+    // Aho-Corasick path, binary 0x00/0xFF, > 0xFF chars, empty keys, duplicate keys, and cascades).
     Random rng = new Random(12345);
     String[] alphabets = {"ab", "abc", "abcd_", "01\u0000\u00ff\u0160"};
-    for (int tc = 0; tc < 2000; tc++) {
+    for (int tc = 0; tc < 5000; tc++) {
       String alpha = alphabets[tc % alphabets.length];
       int tLen = rng.nextInt(100);
       StringBuilder tb = new StringBuilder(tLen);
@@ -400,7 +452,7 @@ public class TemplateExpansionActionTest extends FoundationTestCase {
       }
       String tpl = tb.toString();
 
-      int m = rng.nextInt(12);
+      int m = rng.nextInt(16);
       List<Substitution> subs = new ArrayList<>(m);
       for (int i = 0; i < m; i++) {
         int kLen = rng.nextInt(7);
@@ -408,7 +460,7 @@ public class TemplateExpansionActionTest extends FoundationTestCase {
         for (int j = 0; j < kLen; j++) {
           kb.append(alpha.charAt(rng.nextInt(alpha.length())));
         }
-        int vLen = rng.nextInt(7);
+        int vLen = rng.nextInt(14);
         StringBuilder vb = new StringBuilder(vLen);
         for (int j = 0; j < vLen; j++) {
           vb.append(alpha.charAt(rng.nextInt(alpha.length())));
@@ -416,9 +468,25 @@ public class TemplateExpansionActionTest extends FoundationTestCase {
         subs.add(Substitution.of(kb.toString(), vb.toString()));
       }
 
-      assertThat(NonCascadingTemplateExpander.expand(tpl, subs))
+      assertThat(TemplateExpander.expand(tpl, subs, /* cascadeExpansions= */ false))
           .isEqualTo(expandReferenceIntervals(tpl, subs));
+      assertThat(TemplateExpander.expand(tpl, subs, /* cascadeExpansions= */ true))
+          .isEqualTo(expandReferenceCascading(tpl, subs));
     }
+  }
+
+  /** Reference sequential multi-pass oracle for cascading expansion. */
+  private static String expandReferenceCascading(String template, List<Substitution> subs)
+      throws EvalException, InterruptedException {
+    String cur = template;
+    for (Substitution sub : subs) {
+      String key = sub.getKey();
+      String val = sub.getValue();
+      if (!key.isEmpty()) {
+        cur = cur.replace(key, val);
+      }
+    }
+    return cur;
   }
 
   /** Reference multi-pass interval oracle for priority-ordered non-cascading expansion. */

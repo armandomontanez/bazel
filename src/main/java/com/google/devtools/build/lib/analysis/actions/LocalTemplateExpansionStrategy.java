@@ -26,7 +26,6 @@ import com.google.devtools.build.lib.actions.SpawnResult;
 import com.google.devtools.build.lib.server.FailureDetails.Execution;
 import com.google.devtools.build.lib.server.FailureDetails.FailureDetail;
 import com.google.devtools.build.lib.util.DeterministicWriter;
-import com.google.devtools.build.lib.util.StringUtilities;
 import java.io.IOException;
 import java.util.List;
 import net.starlark.java.eval.EvalException;
@@ -104,13 +103,6 @@ public class LocalTemplateExpansionStrategy implements TemplateExpansionContext 
       boolean cascadeExpansions)
       throws EvalException, IOException, InterruptedException {
     String templateString = template.getContent(resolver);
-    if (!cascadeExpansions) {
-      return NonCascadingTemplateExpander.expand(templateString, substitutions);
-    }
-    for (Substitution entry : substitutions) {
-      templateString =
-          StringUtilities.replaceAllLiteral(templateString, entry.getKey(), entry.getValue());
-    }
-    return templateString;
+    return TemplateExpander.expand(templateString, substitutions, cascadeExpansions);
   }
 }
