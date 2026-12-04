@@ -47,11 +47,12 @@ import net.starlark.java.eval.EvalException;
 @Immutable // if all substitutions are immutable
 public final class TemplateExpansionAction extends AbstractAction {
 
-  private static final String GUID = "786c1fe0-dca8-407a-b108-e1ecd6d1bc7f";
+  private static final String GUID = "d354f85a-95d7-4f8b-96c6-93d4d819c42e";
 
   private final Template template;
   private final ImmutableList<Substitution> substitutions;
   private final boolean makeExecutable;
+  private final boolean cascadeExpansions;
 
   /**
    * Creates a new TemplateExpansionAction instance.
@@ -63,6 +64,7 @@ public final class TemplateExpansionAction extends AbstractAction {
    * @param substitutions the substitutions that will be applied to the template. All substitutions
    *     will be applied in order.
    * @param makeExecutable iff true will change the output file to be executable.
+   * @param cascadeExpansions iff true, later substitutions may match text produced by earlier ones.
    */
   private TemplateExpansionAction(
       ActionOwner owner,
@@ -70,37 +72,87 @@ public final class TemplateExpansionAction extends AbstractAction {
       Artifact primaryOutput,
       Template template,
       List<Substitution> substitutions,
-      boolean makeExecutable) {
+      boolean makeExecutable,
+      boolean cascadeExpansions) {
     super(owner, inputs, ImmutableSet.of(primaryOutput));
     this.template = template;
     this.substitutions = ImmutableList.copyOf(substitutions);
     this.makeExecutable = makeExecutable;
+    this.cascadeExpansions = cascadeExpansions;
+  }
+
+  /**
+   * Creates a new TemplateExpansionAction instance for an artifact template with cascading
+   * expansions enabled.
+   *
+   * @param owner the action owner.
+   * @param templateArtifact the Artifact that will be read as the text template file
+   * @param output the Artifact that will be created by executing this Action.
+   * @param substitutions the substitutions that will be applied to the template. All substitutions
+   *     will be applied in order.
+   * @param makeExecutable iff true will change the output file to be executable.
+   */
+  public TemplateExpansionAction(
+      ActionOwner owner,
+      Artifact templateArtifact,
+      Artifact output,
+      List<Substitution> substitutions,
+      boolean makeExecutable) {
+    this(
+        owner,
+        templateArtifact,
+        output,
+        substitutions,
+        makeExecutable,
+        /* cascadeExpansions= */ true);
   }
 
   /**
    * Creates a new TemplateExpansionAction instance for an artifact template.
    *
    * @param owner the action owner.
-   * @param templateArtifact the Artifact that will be read as the text template
-   *   file
+   * @param templateArtifact the Artifact that will be read as the text template file
    * @param output the Artifact that will be created by executing this Action.
-   * @param substitutions the substitutions that will be applied to the
-   *   template. All substitutions will be applied in order.
-   * @param makeExecutable iff true will change the output file to be
-   *   executable.
+   * @param substitutions the substitutions that will be applied to the template. All substitutions
+   *     will be applied in order.
+   * @param makeExecutable iff true will change the output file to be executable.
+   * @param cascadeExpansions iff true, later substitutions may match text produced by earlier ones.
    */
-  public TemplateExpansionAction(ActionOwner owner,
-                                 Artifact templateArtifact,
-                                 Artifact output,
-                                 List<Substitution> substitutions,
-                                 boolean makeExecutable) {
+  public TemplateExpansionAction(
+      ActionOwner owner,
+      Artifact templateArtifact,
+      Artifact output,
+      List<Substitution> substitutions,
+      boolean makeExecutable,
+      boolean cascadeExpansions) {
     this(
         owner,
         NestedSetBuilder.create(Order.STABLE_ORDER, templateArtifact),
         output,
         Template.forArtifact(templateArtifact),
         substitutions,
-        makeExecutable);
+        makeExecutable,
+        cascadeExpansions);
+  }
+
+  /**
+   * Creates a new TemplateExpansionAction instance without inputs and with cascading expansions
+   * enabled.
+   *
+   * @param owner the action owner.
+   * @param output the Artifact that will be created by executing this Action.
+   * @param template the template
+   * @param substitutions the substitutions that will be applied to the template. All substitutions
+   *     will be applied in order.
+   * @param makeExecutable iff true will change the output file to be executable.
+   */
+  public TemplateExpansionAction(
+      ActionOwner owner,
+      Artifact output,
+      Template template,
+      List<Substitution> substitutions,
+      boolean makeExecutable) {
+    this(owner, output, template, substitutions, makeExecutable, /* cascadeExpansions= */ true);
   }
 
   /**
@@ -109,23 +161,26 @@ public final class TemplateExpansionAction extends AbstractAction {
    * @param owner the action owner.
    * @param output the Artifact that will be created by executing this Action.
    * @param template the template
-   * @param substitutions the substitutions that will be applied to the
-   *   template. All substitutions will be applied in order.
-   * @param makeExecutable iff true will change the output file to be
-   *   executable.
+   * @param substitutions the substitutions that will be applied to the template. All substitutions
+   *     will be applied in order.
+   * @param makeExecutable iff true will change the output file to be executable.
+   * @param cascadeExpansions iff true, later substitutions may match text produced by earlier ones.
    */
-  public TemplateExpansionAction(ActionOwner owner,
-                                 Artifact output,
-                                 Template template,
-                                 List<Substitution> substitutions,
-                                 boolean makeExecutable) {
+  public TemplateExpansionAction(
+      ActionOwner owner,
+      Artifact output,
+      Template template,
+      List<Substitution> substitutions,
+      boolean makeExecutable,
+      boolean cascadeExpansions) {
     this(
         owner,
         NestedSetBuilder.emptySet(Order.STABLE_ORDER),
         output,
         template,
         substitutions,
-        makeExecutable);
+        makeExecutable,
+        cascadeExpansions);
   }
 
   static ActionResult execute(
@@ -165,13 +220,14 @@ public final class TemplateExpansionAction extends AbstractAction {
             .setPrimaryOutput(getPrimaryOutput())
             .setSubstitutions(substitutions)
             .setMakeExecutable(makeExecutable)
+            .setCascadeExpansions(cascadeExpansions)
             .build());
   }
 
   @VisibleForTesting
   public String getFileContents() throws IOException, EvalException, InterruptedException {
     return LocalTemplateExpansionStrategy.getExpandedTemplateUnsafe(
-        template, substitutions, ArtifactPathResolver.IDENTITY);
+        template, substitutions, ArtifactPathResolver.IDENTITY, cascadeExpansions);
   }
 
   @Override
@@ -186,7 +242,8 @@ public final class TemplateExpansionAction extends AbstractAction {
       Fingerprint fp)
       throws EvalException, InterruptedException {
     fp.addString(GUID);
-    fp.addString(String.valueOf(makeExecutable));
+    fp.addBoolean(makeExecutable);
+    fp.addBoolean(cascadeExpansions);
     fp.addString(template.getKey());
     fp.addInt(substitutions.size());
     for (Substitution entry : substitutions) {
@@ -198,8 +255,8 @@ public final class TemplateExpansionAction extends AbstractAction {
   @Override
   public String describeKey() {
     return String.format(
-        "GUID: %s\nmakeExecutable: %s\ntemplate: %s\nsubstitutions: %s\n",
-        GUID, makeExecutable, template.getKey(), substitutions);
+        "GUID: %s\nmakeExecutable: %s\ncascadeExpansions: %s\ntemplate: %s\nsubstitutions: %s\n",
+        GUID, makeExecutable, cascadeExpansions, template.getKey(), substitutions);
   }
 
   @Override
@@ -222,6 +279,10 @@ public final class TemplateExpansionAction extends AbstractAction {
 
   public boolean makeExecutable() {
     return makeExecutable;
+  }
+
+  public boolean cascadeExpansions() {
+    return cascadeExpansions;
   }
 
   @Override

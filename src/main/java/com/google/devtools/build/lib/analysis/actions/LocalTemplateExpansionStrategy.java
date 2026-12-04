@@ -58,7 +58,10 @@ public class LocalTemplateExpansionStrategy implements TemplateExpansionContext 
     try {
       final String expandedTemplate =
           getExpandedTemplateUnsafe(
-              templateMetadata.template(), templateMetadata.substitutions(), ctx.getPathResolver());
+              templateMetadata.template(),
+              templateMetadata.substitutions(),
+              ctx.getPathResolver(),
+              templateMetadata.cascadeExpansions());
       DeterministicWriter deterministicWriter =
           out -> out.write(expandedTemplate.getBytes(ISO_8859_1));
       return fileWriteStrategy.writeOutputToFile(
@@ -85,8 +88,25 @@ public class LocalTemplateExpansionStrategy implements TemplateExpansionContext 
   public static String getExpandedTemplateUnsafe(
       Template template, List<Substitution> substitutions, ArtifactPathResolver resolver)
       throws EvalException, IOException, InterruptedException {
-    String templateString;
-    templateString = template.getContent(resolver);
+    return getExpandedTemplateUnsafe(
+        template, substitutions, resolver, /* cascadeExpansions= */ true);
+  }
+
+  /**
+   * Get the result of the template expansion prior to executing the action. TODO(b/110418949): Stop
+   * public access to this method as it's unhealthy to evaluate the action result without the action
+   * being executed.
+   */
+  public static String getExpandedTemplateUnsafe(
+      Template template,
+      List<Substitution> substitutions,
+      ArtifactPathResolver resolver,
+      boolean cascadeExpansions)
+      throws EvalException, IOException, InterruptedException {
+    String templateString = template.getContent(resolver);
+    if (!cascadeExpansions) {
+      return NonCascadingTemplateExpander.expand(templateString, substitutions);
+    }
     for (Substitution entry : substitutions) {
       templateString =
           StringUtilities.replaceAllLiteral(templateString, entry.getKey(), entry.getValue());

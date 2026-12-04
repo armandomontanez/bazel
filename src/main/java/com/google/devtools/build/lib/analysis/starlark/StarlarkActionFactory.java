@@ -1276,7 +1276,8 @@ public class StarlarkActionFactory implements StarlarkActionFactoryApi {
       FileApi output,
       Dict<?, ?> substitutionsUnchecked,
       Boolean executable,
-      /* TemplateDict */ Object computedSubstitutions)
+      /* TemplateDict */ Object computedSubstitutions,
+      Boolean cascadeExpansions)
       throws EvalException {
     context.checkMutable("actions.expand_template");
     // We use a map to check for duplicate keys
@@ -1304,7 +1305,8 @@ public class StarlarkActionFactory implements StarlarkActionFactoryApi {
             (Artifact) template,
             (Artifact) output,
             substitutionMap.values().asList(),
-            executable);
+            executable,
+            cascadeExpansions);
     registerAction(action);
   }
 

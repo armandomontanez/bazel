@@ -46,6 +46,8 @@ import com.google.devtools.build.lib.vfs.SyscallCache;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Random;
+import java.util.concurrent.atomic.AtomicInteger;
 import net.starlark.java.eval.EvalException;
 import org.junit.Before;
 import org.junit.Test;
@@ -250,6 +252,264 @@ public class TemplateExpansionActionTest extends FoundationTestCase {
         expected,
         ImmutableList.of(
             Substitution.of("%key%", StringEncoding.unicodeToInternal(SPECIAL_CHARS))));
+  }
+
+  @Test
+  public void testKeyDiffersForCascadeExpansions() throws Exception {
+    Artifact outputArtifact2 =
+        ActionsTestUtil.createArtifact(
+            outputRoot, scratch.resolve("/workspace/out/destination.txt"));
+    TemplateExpansionAction cascading =
+        new TemplateExpansionAction(
+            NULL_ACTION_OWNER,
+            outputArtifact,
+            Template.forString(TEMPLATE),
+            ImmutableList.of(Substitution.of("%key%", "foo")),
+            /* makeExecutable= */ false,
+            /* cascadeExpansions= */ true);
+    TemplateExpansionAction nonCascading =
+        new TemplateExpansionAction(
+            NULL_ACTION_OWNER,
+            outputArtifact2,
+            Template.forString(TEMPLATE),
+            ImmutableList.of(Substitution.of("%key%", "foo")),
+            /* makeExecutable= */ false,
+            /* cascadeExpansions= */ false);
+
+    assertThat(computeKey(cascading)).isNotEqualTo(computeKey(nonCascading));
+    assertThat(cascading.describeKey()).contains("cascadeExpansions: true");
+    assertThat(nonCascading.describeKey()).contains("cascadeExpansions: false");
+  }
+
+  @Test
+  public void testCascadeExpansionsFalsePreventsCascadingAndBridging() throws Exception {
+    // 1. Swapping placeholders without cascading
+    assertThat(
+            NonCascadingTemplateExpander.expand(
+                "{A} and {B}",
+                ImmutableList.of(Substitution.of("{A}", "{B}"), Substitution.of("{B}", "{A}"))))
+        .isEqualTo("{B} and {A}");
+
+    // 2. Replacement containing a subsequent key is not re-expanded
+    Executor executor = new TestExecutorBuilder(fileSystem, directories).build();
+    TemplateExpansionAction nonCascading =
+        new TemplateExpansionAction(
+            NULL_ACTION_OWNER,
+            outputArtifact,
+            Template.forString("first={A}, second={B}"),
+            ImmutableList.of(Substitution.of("{A}", "contains_{B}"), Substitution.of("{B}", "VAL")),
+            /* makeExecutable= */ false,
+            /* cascadeExpansions= */ false);
+    ActionResult unused = nonCascading.execute(createContext(executor));
+    assertThat(FileSystemUtils.readContentAsLatin1(output))
+        .isEqualTo("first=contains_{B}, second=VAL");
+
+    // 3. Deleting or replacing an interior token does not bridge outer text into a later match
+    assertThat(
+            NonCascadingTemplateExpander.expand(
+                "fooXbar and f_bar",
+                ImmutableList.of(
+                    Substitution.of("X", ""),
+                    Substitution.of("_", "oo"),
+                    Substitution.of("foobar", "BRIDGED"))))
+        .isEqualTo("foobar and foobar");
+  }
+
+  @Test
+  public void testCascadeExpansionsFalseRespectsSpecificationPriorityOrder() throws Exception {
+    // Partial overlap: earlier-specified substitution claims shared characters first.
+    assertThat(
+            NonCascadingTemplateExpander.expand(
+                "abc", ImmutableList.of(Substitution.of("bc", "Y"), Substitution.of("ab", "X"))))
+        .isEqualTo("aY");
+    assertThat(
+            NonCascadingTemplateExpander.expand(
+                "abc", ImmutableList.of(Substitution.of("ab", "X"), Substitution.of("bc", "Y"))))
+        .isEqualTo("Xc");
+
+    // Prefix overlap: earlier-specified substitution wins.
+    assertThat(
+            NonCascadingTemplateExpander.expand(
+                "$FOO_BAR $FOO",
+                ImmutableList.of(Substitution.of("$FOO", "1"), Substitution.of("$FOO_BAR", "2"))))
+        .isEqualTo("1_BAR 1");
+    assertThat(
+            NonCascadingTemplateExpander.expand(
+                "$FOO_BAR $FOO",
+                ImmutableList.of(Substitution.of("$FOO_BAR", "2"), Substitution.of("$FOO", "1"))))
+        .isEqualTo("2 1");
+
+    // Suffix overlap: earlier-specified substitution wins.
+    assertThat(
+            NonCascadingTemplateExpander.expand(
+                "MY_VAR",
+                ImmutableList.of(Substitution.of("VAR", "1"), Substitution.of("MY_VAR", "2"))))
+        .isEqualTo("MY_1");
+    assertThat(
+            NonCascadingTemplateExpander.expand(
+                "MY_VAR",
+                ImmutableList.of(Substitution.of("MY_VAR", "2"), Substitution.of("VAR", "1"))))
+        .isEqualTo("2");
+  }
+
+  @Test
+  public void testCascadeExpansionsFalseEvaluatesComputedSubstitutionOnce() throws Exception {
+    AtomicInteger evalCount = new AtomicInteger(0);
+    Substitution countingSub =
+        new Substitution.ComputedSubstitution("{K}") {
+          @Override
+          public String getValue() {
+            evalCount.incrementAndGet();
+            return "V";
+          }
+        };
+
+    String expanded =
+        NonCascadingTemplateExpander.expand(
+            "{K}-{K}-{K}", ImmutableList.of(countingSub, Substitution.of("{OTHER}", "O")));
+    assertThat(expanded).isEqualTo("V-V-V");
+    assertThat(evalCount.get()).isEqualTo(1);
+  }
+
+  @Test
+  public void testNonCascadingExpanderWideClustersAndRandomOracleEquivalence() throws Exception {
+    // Exercise cluster widths > 64 and > 8192 (bitset and TreeMap paths).
+    for (int clusterTarget : new int[] {100, 9000}) {
+      String longA = "a".repeat(clusterTarget);
+      String longB = "a".repeat(clusterTarget - 1) + "b";
+      String tpl = longA + "b";
+      List<Substitution> subs =
+          ImmutableList.of(
+              Substitution.of(longB, "SECOND"),
+              Substitution.of(longA, "FIRST"),
+              Substitution.of("ab", "TINY"));
+      assertThat(NonCascadingTemplateExpander.expand(tpl, subs))
+          .isEqualTo(expandReferenceIntervals(tpl, subs));
+    }
+
+    // Property test across 2,000 random & adversarial cases (including binary 0x00/0xFF, > 0xFF
+    // chars, empty keys, and dense overlapping keys).
+    Random rng = new Random(12345);
+    String[] alphabets = {"ab", "abc", "abcd_", "01\u0000\u00ff\u0160"};
+    for (int tc = 0; tc < 2000; tc++) {
+      String alpha = alphabets[tc % alphabets.length];
+      int tLen = rng.nextInt(100);
+      StringBuilder tb = new StringBuilder(tLen);
+      for (int i = 0; i < tLen; i++) {
+        tb.append(alpha.charAt(rng.nextInt(alpha.length())));
+      }
+      String tpl = tb.toString();
+
+      int m = rng.nextInt(12);
+      List<Substitution> subs = new ArrayList<>(m);
+      for (int i = 0; i < m; i++) {
+        int kLen = rng.nextInt(7);
+        StringBuilder kb = new StringBuilder(kLen);
+        for (int j = 0; j < kLen; j++) {
+          kb.append(alpha.charAt(rng.nextInt(alpha.length())));
+        }
+        int vLen = rng.nextInt(7);
+        StringBuilder vb = new StringBuilder(vLen);
+        for (int j = 0; j < vLen; j++) {
+          vb.append(alpha.charAt(rng.nextInt(alpha.length())));
+        }
+        subs.add(Substitution.of(kb.toString(), vb.toString()));
+      }
+
+      assertThat(NonCascadingTemplateExpander.expand(tpl, subs))
+          .isEqualTo(expandReferenceIntervals(tpl, subs));
+    }
+  }
+
+  /** Reference multi-pass interval oracle for priority-ordered non-cascading expansion. */
+  private static String expandReferenceIntervals(String template, List<Substitution> subs)
+      throws EvalException, InterruptedException {
+    int n = template.length();
+    if (n == 0 || subs.isEmpty()) {
+      return template;
+    }
+    List<int[]> untouched = new ArrayList<>();
+    untouched.add(new int[] {0, n});
+    List<int[]> accepted = new ArrayList<>();
+
+    for (int i = 0; i < subs.size(); i++) {
+      String key = subs.get(i).getKey();
+      int klen = key.length();
+      if (klen == 0 || untouched.isEmpty()) {
+        continue;
+      }
+      List<int[]> nextUntouched = new ArrayList<>(untouched.size());
+      int segIdx = 0;
+      int pos = untouched.get(0)[0];
+      while (segIdx < untouched.size()) {
+        int[] seg = untouched.get(segIdx);
+        if (pos < seg[0]) {
+          pos = seg[0];
+        }
+        if (seg[1] - pos < klen) {
+          if (seg[0] < seg[1]) {
+            nextUntouched.add(seg);
+          }
+          segIdx++;
+          continue;
+        }
+        int idx = template.indexOf(key, pos);
+        if (idx < 0) {
+          while (segIdx < untouched.size()) {
+            int[] rem = untouched.get(segIdx++);
+            if (rem[0] < rem[1]) {
+              nextUntouched.add(rem);
+            }
+          }
+          break;
+        }
+        while (segIdx < untouched.size() && untouched.get(segIdx)[1] <= idx) {
+          int[] passed = untouched.get(segIdx++);
+          if (passed[0] < passed[1]) {
+            nextUntouched.add(passed);
+          }
+        }
+        if (segIdx >= untouched.size()) {
+          break;
+        }
+        seg = untouched.get(segIdx);
+        if (idx < seg[0]) {
+          pos = seg[0];
+          continue;
+        }
+        if (idx + klen <= seg[1]) {
+          if (seg[0] < idx) {
+            nextUntouched.add(new int[] {seg[0], idx});
+          }
+          accepted.add(new int[] {idx, idx + klen, i});
+          seg[0] = idx + klen;
+          pos = seg[0];
+          if (seg[0] == seg[1]) {
+            segIdx++;
+          }
+        } else {
+          if (seg[0] < seg[1]) {
+            nextUntouched.add(seg);
+          }
+          segIdx++;
+        }
+      }
+      untouched = nextUntouched;
+    }
+
+    if (accepted.isEmpty()) {
+      return template;
+    }
+    accepted.sort((a, b) -> Integer.compare(a[0], b[0]));
+    StringBuilder out = new StringBuilder(n);
+    int cursor = 0;
+    for (int[] m : accepted) {
+      out.append(template, cursor, m[0]);
+      out.append(subs.get(m[2]).getValue());
+      cursor = m[1];
+    }
+    out.append(template, cursor, n);
+    return out.toString();
   }
 
   private String computeKey(TemplateExpansionAction action)

@@ -435,5 +435,59 @@ EOF
   assert_equals "foo : delta" "$(cat bazel-bin/pkg/expanded1)"
 }
 
+function test_expand_template_cascade_expansions_toggle() {
+  mkdir -p pkg
+  cat > pkg/rules.bzl <<'EOF'
+def _my_expand_impl(ctx):
+    ctx.actions.expand_template(
+        template = ctx.file.template,
+        output = ctx.outputs.output,
+        substitutions = {
+            "{A}": "{B}",
+            "{B}": "{A}",
+        },
+        cascade_expansions = ctx.attr.cascade,
+    )
+
+my_expand = rule(
+    implementation = _my_expand_impl,
+    attrs = {
+        "template": attr.label(allow_single_file = True),
+        "output": attr.output(),
+        "cascade": attr.bool(default = True),
+    },
+)
+EOF
+  printf "{A}:{B}" > pkg/template.txt
+  cat > pkg/BUILD <<'EOF'
+load("rules.bzl", "my_expand")
+
+my_expand(
+    name = "expand",
+    template = "template.txt",
+    output = "expanded.txt",
+    cascade = False,
+)
+EOF
+
+  bazel build //pkg:expand || fail "Expected non-cascading build to succeed"
+  assert_equals "{B}:{A}" "$(cat bazel-bin/pkg/expanded.txt)"
+
+  # Flip cascade to True on the same output artifact to verify action key invalidation.
+  cat > pkg/BUILD <<'EOF'
+load("rules.bzl", "my_expand")
+
+my_expand(
+    name = "expand",
+    template = "template.txt",
+    output = "expanded.txt",
+    cascade = True,
+)
+EOF
+
+  bazel build //pkg:expand || fail "Expected cascading rebuild to succeed"
+  assert_equals "{A}:{A}" "$(cat bazel-bin/pkg/expanded.txt)"
+}
+
 run_suite "Integration tests of ${PRODUCT_NAME} using the execution phase."
 

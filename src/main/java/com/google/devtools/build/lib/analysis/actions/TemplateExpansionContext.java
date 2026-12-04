@@ -33,7 +33,8 @@ public interface TemplateExpansionContext extends ActionContext {
       Template template,
       Artifact primaryOutput,
       ImmutableList<Substitution> substitutions,
-      boolean makeExecutable) {
+      boolean makeExecutable,
+      boolean cascadeExpansions) {
     public TemplateMetadata {
       requireNonNull(template, "template");
       requireNonNull(primaryOutput, "primaryOutput");
@@ -41,7 +42,8 @@ public interface TemplateExpansionContext extends ActionContext {
     }
 
     public static Builder builder() {
-      return new AutoBuilder_TemplateExpansionContext_TemplateMetadata_Builder();
+      return new AutoBuilder_TemplateExpansionContext_TemplateMetadata_Builder()
+          .setCascadeExpansions(true);
     }
 
     /** Builder of {@link TemplateMetadata} instances. */
@@ -54,6 +56,8 @@ public interface TemplateExpansionContext extends ActionContext {
       public abstract Builder setSubstitutions(ImmutableList<Substitution> value);
 
       public abstract Builder setMakeExecutable(boolean value);
+
+      public abstract Builder setCascadeExpansions(boolean value);
 
       public abstract TemplateMetadata build();
     }

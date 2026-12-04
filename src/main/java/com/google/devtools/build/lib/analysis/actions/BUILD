@@ -407,6 +407,7 @@ java_library(
     name = "template_expansion_action",
     srcs = [
         "LocalTemplateExpansionStrategy.java",
+        "NonCascadingTemplateExpander.java",
         "TemplateExpansionAction.java",
         "TemplateExpansionContext.java",
     ],

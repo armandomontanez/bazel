@@ -4909,6 +4909,127 @@ public final class StarlarkRuleContextTest extends BuildViewTestCase {
   }
 
   @Test
+  public void testTemplateExpansionCascadeExpansionsFalse() throws Exception {
+    scratch.file(
+        "test/rules.bzl",
+        "def _to_placeholder(val):",
+        "  return '{A}_from_' + val",
+        "",
+        "def _undertest_impl(ctx):",
+        "  td = ctx.actions.template_dict()",
+        "  td.add('{B}', '{A}')",
+        "  td.add_joined('{JOINED}', depset(['x']), map_each = _to_placeholder, join_with = '')",
+        "  td.add('{A}', 'FINAL_A')",
+        "  ctx.actions.expand_template(",
+        "      output = ctx.outputs.out_no_cascade,",
+        "      template = ctx.file.template,",
+        "      substitutions = {'$FOO': '1', '$FOO_BAR': '2'},",
+        "      computed_substitutions = td,",
+        "      cascade_expansions = False,",
+        "  )",
+        "  ctx.actions.expand_template(",
+        "      output = ctx.outputs.out_cascade,",
+        "      template = ctx.file.template,",
+        "      substitutions = {'$FOO': '1', '$FOO_BAR': '2'},",
+        "      computed_substitutions = td,",
+        "  )",
+        "undertest_rule = rule(",
+        "  implementation = _undertest_impl,",
+        "  outputs = {",
+        "      'out_no_cascade': '%{name}_no_cascade.txt',",
+        "      'out_cascade': '%{name}_cascade.txt',",
+        "  },",
+        "  attrs = {'template': attr.label(allow_single_file = True)},",
+        "  _skylark_testable = True,",
+        ")",
+        testingRuleDefinition);
+    scratch.file("test/template.txt", "{A} | {B} | {JOINED} | $FOO_BAR");
+    scratch.file(
+        "test/BUILD",
+        """
+        load(':rules.bzl', 'undertest_rule', 'testing_rule')
+        undertest_rule(
+            name = 'undertest',
+            template = ':template.txt',
+        )
+        testing_rule(
+            name = 'testing',
+            dep = ':undertest',
+        )
+        """);
+    StarlarkRuleContext ruleContext = createRuleContext("//test:testing");
+    setRuleContext(ruleContext);
+    ev.update("actions_by_file", ev.eval("ruleContext.attr.dep[Actions].by_file"));
+    ev.update(
+        "no_cascade_action",
+        ev.eval(
+            "[a for f, a in actions_by_file.items()"
+                + " if f.basename == 'undertest_no_cascade.txt'][0]"));
+    ev.update(
+        "cascade_action",
+        ev.eval(
+            "[a for f, a in actions_by_file.items()"
+                + " if f.basename == 'undertest_cascade.txt'][0]"));
+
+    // With cascade_expansions = False, {B} -> {A} and {JOINED} -> {A}_from_x are NOT re-expanded
+    // by the later {A} -> FINAL_A substitution, and $FOO precedes $FOO_BAR so $FOO_BAR -> 1_BAR.
+    assertThat(ev.eval("no_cascade_action.content"))
+        .isEqualTo("FINAL_A | {A} | {A}_from_x | 1_BAR\n");
+    assertThat(ev.eval("cascade_action.content"))
+        .isEqualTo("FINAL_A | FINAL_A | FINAL_A_from_x | 1_BAR\n");
+  }
+
+  @Test
+  public void testTemplateExpansionCascadeExpansionsFalseStillValidatesMapEachOnEmptyTemplate()
+      throws Exception {
+    scratch.file(
+        "test/rules.bzl",
+        "def _bad_map(file):",
+        "  return file.owner",
+        "",
+        "def _undertest_impl(ctx):",
+        "  td = ctx.actions.template_dict()",
+        "  td.add_joined('%files%', depset(ctx.files.template), map_each = _bad_map, join_with = '')",
+        "  ctx.actions.expand_template(",
+        "      output = ctx.outputs.out,",
+        "      template = ctx.file.template,",
+        "      computed_substitutions = td,",
+        "      cascade_expansions = False,",
+        "  )",
+        "undertest_rule = rule(",
+        "  implementation = _undertest_impl,",
+        "  outputs = {'out': '%{name}.txt'},",
+        "  attrs = {'template': attr.label(allow_single_file = True)},",
+        "  _skylark_testable = True,",
+        ")",
+        testingRuleDefinition);
+    scratch.file("test/template.txt");
+    scratch.file(
+        "test/BUILD",
+        """
+        load(':rules.bzl', 'undertest_rule', 'testing_rule')
+        undertest_rule(
+            name = 'undertest',
+            template = ':template.txt',
+        )
+        testing_rule(
+            name = 'testing',
+            dep = ':undertest',
+        )
+        """);
+    StarlarkRuleContext ruleContext = createRuleContext("//test:testing");
+    setRuleContext(ruleContext);
+    ev.update("file", ev.eval("ruleContext.attr.dep[DefaultInfo].files.to_list()[0]"));
+    ev.update("action", ev.eval("ruleContext.attr.dep[Actions].by_file[file]"));
+
+    EvalException evalException =
+        assertThrows(EvalException.class, () -> ev.eval("action.content"));
+    assertThat(evalException)
+        .hasMessageThat()
+        .contains("Function provided to map_each must return string, None, or list of strings");
+  }
+
+  @Test
   public void transformFile_correctActionGenerated(
       @TestParameter({"ctx.actions.transform_info_file", "ctx.actions.transform_version_file"})
           String apiMethod)

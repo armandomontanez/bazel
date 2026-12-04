@@ -1102,9 +1102,11 @@ This function must be top-level, i.e. lambdas and nested functions are not allow
       doc =
           "Creates a template expansion action. When the action is executed, it will "
               + "generate a file based on a template. Parts of the template will be replaced "
-              + "using the <code>substitutions</code> dictionary, in the order the substitutions "
-              + "are specified. Whenever a key of the dictionary appears in the template (or a "
-              + "result of a previous substitution), it is replaced with the associated value. "
+              + "using the <code>substitutions</code> dictionary and "
+              + "<code>computed_substitutions</code>, in the order the substitutions "
+              + "are specified. Whenever a key appears in the template (or in a result of a "
+              + "previous substitution when <code>cascade_expansions</code> is "
+              + "<code>True</code>), it is replaced with the associated value. "
               + "There is no special syntax for the keys. You may, for example, use curly braces "
               + "to avoid conflicts (for example, <code>{KEY}</code>). "
               + "<a href=\"https://github.com/bazelbuild/examples/blob/main/rules/"
@@ -1139,14 +1141,27 @@ This function must be top-level, i.e. lambdas and nested functions are not allow
             positional = false,
             allowedTypes = {@ParamType(type = TemplateDictApi.class)},
             defaultValue = "unbound",
-            doc = "Substitutions to make when expanding the template.")
+            doc = "Substitutions to make when expanding the template."),
+        @Param(
+            name = "cascade_expansions",
+            defaultValue = "True",
+            named = true,
+            positional = false,
+            doc =
+                "If <code>True</code> (the default), substitutions are applied sequentially so"
+                    + " later substitutions may also match and replace text produced by earlier"
+                    + " substitutions. If <code>False</code>, substitutions only match against"
+                    + " untouched regions of the original template (in the order the"
+                    + " substitutions were specified), never inside or across replacement"
+                    + " values.")
       })
   void expandTemplate(
       FileApi template,
       FileApi output,
       Dict<?, ?> substitutionsUnchecked,
       Boolean executable,
-      Object computedSubstitutions)
+      Object computedSubstitutions,
+      Boolean cascadeExpansions)
       throws EvalException;
 
   @StarlarkMethod(
