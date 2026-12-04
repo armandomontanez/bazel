@@ -46,6 +46,8 @@ import com.google.devtools.build.lib.vfs.SyscallCache;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Random;
+import java.util.concurrent.atomic.AtomicInteger;
 import net.starlark.java.eval.EvalException;
 import org.junit.Before;
 import org.junit.Test;
@@ -250,6 +252,167 @@ public class TemplateExpansionActionTest extends FoundationTestCase {
         expected,
         ImmutableList.of(
             Substitution.of("%key%", StringEncoding.unicodeToInternal(SPECIAL_CHARS))));
+  }
+
+  @Test
+  public void testExpanderHandlesCascadesSeamBridgingAndPreemption() throws Exception {
+    // Firewall-isolated interior cascade pre-expanded in a single pass.
+    assertThat(
+            TemplateExpander.expand(
+                "x = %A%, y = %B%",
+                ImmutableList.of(
+                    Substitution.of("%A%", "%B%+1"),
+                    Substitution.of("%B%", "42"),
+                    Substitution.of("%C%", "unused"))))
+        .isEqualTo("x = 42+1, y = 42");
+
+    // Cascaded match at rank 1 preempts untouched match at rank 2 ("X_ac" -> "a_ac" -> "Wc").
+    assertThat(
+            TemplateExpander.expand(
+                "X_ac",
+                ImmutableList.of(
+                    Substitution.of("X", "a"),
+                    Substitution.of("a_a", "W"),
+                    Substitution.of("ac", "Z"))))
+        .isEqualTo("Wc");
+
+    // Adjacent replacements combine to trigger a later rank ("XY" -> "ab" -> "Z").
+    assertThat(
+            TemplateExpander.expand(
+                "XY",
+                ImmutableList.of(
+                    Substitution.of("X", "a"),
+                    Substitution.of("Y", "b"),
+                    Substitution.of("ab", "Z"))))
+        .isEqualTo("Z");
+
+    // Deletion bridges outer characters into a later match ("fooXbar" -> "foobar" -> "Z").
+    assertThat(
+            TemplateExpander.expand(
+                "fooXbar",
+                ImmutableList.of(
+                    Substitution.of("X", ""),
+                    Substitution.of("Y", "unused"),
+                    Substitution.of("foobar", "Z"))))
+        .isEqualTo("Z");
+
+    // Mixed firewall-isolated and seam-cascading occurrences of the same key without double
+    // expansion ("!X! X_b" -> "!a! a_b" -> "!b! b_b" -> "!b! Z", where later rank b->Q must not
+    // re-expand pre-cascaded "!b!").
+    List<Substitution> mixedCascadeSubs =
+        ImmutableList.of(
+            Substitution.of("X", "a"),
+            Substitution.of("a", "b"),
+            Substitution.of("b_b", "Z"),
+            Substitution.of("b", "Q"));
+    assertThat(TemplateExpander.expand("!X! X_b", mixedCascadeSubs))
+        .isEqualTo(expandReferenceSequential("!X! X_b", mixedCascadeSubs));
+  }
+
+  @Test
+  public void testExpanderRespectsOverlapsAndDuplicateKeys() throws Exception {
+    // Partial, prefix, and suffix overlaps across > 8 keys (exercising Aho-Corasick path).
+    List<Substitution> subs =
+        ImmutableList.of(
+            Substitution.of("$FOO", "1"),
+            Substitution.of("$FOO_BAR", "2"),
+            Substitution.of("MY_VAR", "3"),
+            Substitution.of("VAR", "4"),
+            Substitution.of("K5", "V5"),
+            Substitution.of("K6", "V6"),
+            Substitution.of("K7", "V7"),
+            Substitution.of("K8", "V8"),
+            Substitution.of("K9", "V9"),
+            Substitution.of("K9", "DUPLICATE_IGNORED"));
+    String tpl = "$FOO_BAR $FOO MY_VAR VAR K9";
+    assertThat(TemplateExpander.expand(tpl, subs))
+        .isEqualTo(expandReferenceSequential(tpl, subs));
+  }
+
+  @Test
+  public void testExpanderEvaluatesComputedSubstitutionOnce() throws Exception {
+    for (String tpl : new String[] {"{K}-{K}-{K}", "no-matches", ""}) {
+      AtomicInteger evalCount = new AtomicInteger(0);
+      Substitution countingSub =
+          new Substitution.ComputedSubstitution("{K}") {
+            @Override
+            public String getValue() {
+              evalCount.incrementAndGet();
+              return "V";
+            }
+          };
+
+      List<Substitution> subs =
+          ImmutableList.of(
+              countingSub, Substitution.of("{O1}", "1"), Substitution.of("{O2}", "2"));
+      String actual = TemplateExpander.expand(tpl, subs);
+      assertThat(evalCount.get()).isEqualTo(1);
+      assertThat(actual).isEqualTo(expandReferenceSequential(tpl, subs));
+    }
+  }
+
+  @Test
+  public void testExpanderRandomOracleEquivalence() throws Exception {
+    for (int len : new int[] {100, 9000}) {
+      String longA = "a".repeat(len);
+      String longB = "a".repeat(len - 1) + "b";
+      String tpl = longA + "b";
+      List<Substitution> subs =
+          ImmutableList.of(
+              Substitution.of(longB, "SECOND"),
+              Substitution.of(longA, "FIRST"),
+              Substitution.of("ab", "TINY"));
+      assertThat(TemplateExpander.expand(tpl, subs))
+          .isEqualTo(expandReferenceSequential(tpl, subs));
+    }
+
+    // Property test across 5,000 random & adversarial cases (covering 0, 1, 2, <= 8 SIMD path,
+    // > 8 Aho-Corasick path, binary 0x00/0xFF, > 0xFF chars, empty keys, duplicate keys, and
+    // multi-hop cascades).
+    Random rng = new Random(12345);
+    String[] alphabets = {"ab", "abc", "abcd_", "01\u0000\u00ff\u0160"};
+    for (int tc = 0; tc < 5000; tc++) {
+      String alpha = alphabets[tc % alphabets.length];
+      int tLen = rng.nextInt(100);
+      StringBuilder tb = new StringBuilder(tLen);
+      for (int i = 0; i < tLen; i++) {
+        tb.append(alpha.charAt(rng.nextInt(alpha.length())));
+      }
+      String tpl = tb.toString();
+
+      int m = rng.nextInt(16);
+      List<Substitution> subs = new ArrayList<>(m);
+      for (int i = 0; i < m; i++) {
+        int kLen = rng.nextInt(7);
+        StringBuilder kb = new StringBuilder(kLen);
+        for (int j = 0; j < kLen; j++) {
+          kb.append(alpha.charAt(rng.nextInt(alpha.length())));
+        }
+        int vLen = rng.nextInt(14);
+        StringBuilder vb = new StringBuilder(vLen);
+        for (int j = 0; j < vLen; j++) {
+          vb.append(alpha.charAt(rng.nextInt(alpha.length())));
+        }
+        subs.add(Substitution.of(kb.toString(), vb.toString()));
+      }
+
+      assertThat(TemplateExpander.expand(tpl, subs))
+          .isEqualTo(expandReferenceSequential(tpl, subs));
+    }
+  }
+
+  /** Reference sequential multi-pass oracle matching legacy LocalTemplateExpansionStrategy. */
+  private static String expandReferenceSequential(String template, List<Substitution> subs)
+      throws EvalException, InterruptedException {
+    String cur = template;
+    for (Substitution sub : subs) {
+      String key = sub.getKey();
+      String val = sub.getValue();
+      if (!key.isEmpty()) {
+        cur = cur.replace(key, val);
+      }
+    }
+    return cur;
   }
 
   private String computeKey(TemplateExpansionAction action)

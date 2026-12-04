@@ -26,7 +26,6 @@ import com.google.devtools.build.lib.actions.SpawnResult;
 import com.google.devtools.build.lib.server.FailureDetails.Execution;
 import com.google.devtools.build.lib.server.FailureDetails.FailureDetail;
 import com.google.devtools.build.lib.util.DeterministicWriter;
-import com.google.devtools.build.lib.util.StringUtilities;
 import java.io.IOException;
 import java.util.List;
 import net.starlark.java.eval.EvalException;
@@ -85,12 +84,7 @@ public class LocalTemplateExpansionStrategy implements TemplateExpansionContext 
   public static String getExpandedTemplateUnsafe(
       Template template, List<Substitution> substitutions, ArtifactPathResolver resolver)
       throws EvalException, IOException, InterruptedException {
-    String templateString;
-    templateString = template.getContent(resolver);
-    for (Substitution entry : substitutions) {
-      templateString =
-          StringUtilities.replaceAllLiteral(templateString, entry.getKey(), entry.getValue());
-    }
-    return templateString;
+    String templateString = template.getContent(resolver);
+    return TemplateExpander.expand(templateString, substitutions);
   }
 }
